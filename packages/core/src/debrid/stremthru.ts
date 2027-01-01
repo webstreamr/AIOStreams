@@ -37,6 +37,23 @@ const logger = createLogger('debrid:stremthru');
 
 const CHECK_CACHE_READ_BATCH = 500;
 
+const TORBOX_LOOKUP_RETRY_DELAYS_MS = [1000, 2000];
+
+/** TorBox can briefly 404 when StremThru looks up a torrent it just added. */
+function isTorboxLookupMiss(error: unknown): boolean {
+  if (!(error instanceof StremThruError) || error.statusCode !== 404) {
+    return false;
+  }
+  const upstream = (
+    error.body as
+      { error?: { store_name?: string; path?: string } } | null | undefined
+  )?.error;
+  return (
+    upstream?.store_name === 'torbox' &&
+    upstream.path === '/v1/api/torrents/mylist'
+  );
+}
+
 function convertStremThruError(error: StremThruError): DebridError {
   return new DebridError(error.message, {
     statusCode: error.statusCode,
@@ -417,7 +434,8 @@ export class StremThruService
   public async _addMagnet(
     input:
       | { magnet: string; torrent?: never }
-      | { magnet?: never; torrent: File | string }
+      | { magnet?: never; torrent: File | string },
+    attempt = 0
   ): Promise<DebridDownload> {
     try {
       const result = await this.stremthru.store.addMagnet(input);
@@ -442,6 +460,15 @@ export class StremThruService
         })),
       };
     } catch (error) {
+      const retryDelay = TORBOX_LOOKUP_RETRY_DELAYS_MS[attempt];
+      if (retryDelay !== undefined && isTorboxLookupMiss(error)) {
+        logger.warn(
+          { attempt, retryDelay },
+          'TorBox could not find the torrent it just added; retrying'
+        );
+        await new Promise((resolve) => setTimeout(resolve, retryDelay));
+        return this._addMagnet(input, attempt + 1);
+      }
       throw error instanceof StremThruError
         ? convertStremThruError(error)
         : error;
